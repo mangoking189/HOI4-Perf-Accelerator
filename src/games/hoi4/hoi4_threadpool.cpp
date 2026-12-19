@@ -360,7 +360,7 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
     }
 
     const int32_t target = (count >= num_slots) ? num_slots : count;
-    uint16_t fallback_slots[kMaxCachedSlots]{};
+    uint8_t fallback_slots[kMaxCachedSlots];
     int32_t fallback_count = 0;
     int32_t woken = 0;
 
@@ -381,10 +381,10 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
             wake_fn(slot);
             ++woken;
             if (*state_ptr != 2u) {
-                fallback_slots[fallback_count++] = static_cast<uint16_t>(i);
+                fallback_slots[fallback_count++] = static_cast<uint8_t>(i);
             }
         } else if (state != 2u) {
-            fallback_slots[fallback_count++] = static_cast<uint16_t>(i);
+            fallback_slots[fallback_count++] = static_cast<uint8_t>(i);
         }
     }
 
