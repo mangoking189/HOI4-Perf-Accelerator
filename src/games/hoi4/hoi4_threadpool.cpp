@@ -100,8 +100,77 @@ inline int32_t QueuedItemCount(const volatile int32_t* head, const volatile int3
     return (diff > 1024) ? 1024 : diff;
 }
 
+inline void PrefetchQueueControl(const uint8_t* queue) noexcept {
+    if (!queue) return;
+    _mm_prefetch(reinterpret_cast<const char*>(queue), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(queue + 0x40u), _MM_HINT_T0);
+}
+
 thread_local bool     t_is_ecore_worker = false;
 thread_local uint64_t t_last_work_tsc   = 0ULL;
+
+// Worker contexts live for a task-manager worker's lifetime. Cache its queue
+// view once rather than rebuilding the same pointer chain for every task pop.
+struct WorkerHotContext {
+    const void* worker_ctx = nullptr;
+    uint8_t* manager = nullptr;
+    uint8_t* lane = nullptr;
+    uint8_t* local_queue = nullptr;
+    uint8_t* global_queue = nullptr;
+    const volatile uint8_t* stop_flag = nullptr;
+    const volatile int32_t* active_run = nullptr;
+    const volatile int32_t* local_head = nullptr;
+    const volatile int32_t* local_tail = nullptr;
+    const volatile int32_t* global_head = nullptr;
+    const volatile int32_t* global_tail = nullptr;
+    int32_t priority = -1;
+    uint32_t lane_index = 0u;
+    bool ready = false;
+};
+
+thread_local WorkerHotContext t_worker_hot{};
+
+bool BuildWorkerHotContext(const void* worker_ctx, WorkerHotContext& out) noexcept {
+    if (!worker_ctx || g_off_worker_prio == 0u) {
+        out = {};
+        return false;
+    }
+
+    auto* const worker = reinterpret_cast<uint8_t*>(const_cast<void*>(worker_ctx));
+    auto* const manager = *reinterpret_cast<uint8_t**>(worker);
+    const int32_t priority =
+        *reinterpret_cast<const int32_t*>(worker + g_off_worker_prio);
+    if (!manager || priority < 0 || priority > 2) {
+        out = {};
+        return false;
+    }
+
+    const uint32_t lane_index =
+        (priority == 2) ? 0u : ((priority == 0) ? 2u : 1u);
+    auto* const lane = manager + 0x100u + static_cast<size_t>(lane_index) * 0x2C0u;
+    auto* const local_queue = worker + 0x100u;
+    auto* const global_header = *reinterpret_cast<uint8_t**>(lane + 0x298u);
+    auto* const global_queue = global_header ? (global_header + 0x80u) : nullptr;
+
+    out = {};
+    out.worker_ctx = worker_ctx;
+    out.manager = manager;
+    out.lane = lane;
+    out.local_queue = local_queue;
+    out.global_queue = global_queue;
+    out.stop_flag = reinterpret_cast<const volatile uint8_t*>(worker + 0x13u);
+    out.active_run = reinterpret_cast<const volatile int32_t*>(lane + 0x40u);
+    out.local_head = reinterpret_cast<const volatile int32_t*>(local_queue);
+    out.local_tail = reinterpret_cast<const volatile int32_t*>(local_queue + 0x40u);
+    out.global_head = global_queue
+        ? reinterpret_cast<const volatile int32_t*>(global_queue) : nullptr;
+    out.global_tail = global_queue
+        ? reinterpret_cast<const volatile int32_t*>(global_queue + 0x40u) : nullptr;
+    out.priority = priority;
+    out.lane_index = lane_index;
+    out.ready = true;
+    return true;
+}
 
 std::atomic<uint32_t> g_pinned_perf{0};
 std::atomic<uint32_t> g_pinned_eff{0};
@@ -293,25 +362,25 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         return g_orig_try_pop(worker_ctx, out_task);
     }
 
-    auto* w = reinterpret_cast<uint8_t*>(worker_ctx);
-    auto* mgr = *reinterpret_cast<uint8_t**>(w);
-    const int32_t prio = *reinterpret_cast<const int32_t*>(w + g_off_worker_prio);
-    if (!mgr || prio < 0 || prio > 2) {
-        return g_orig_try_pop(worker_ctx, out_task);
+    WorkerHotContext& hot = t_worker_hot;
+    if (!hot.ready || hot.worker_ctx != worker_ctx ||
+        *reinterpret_cast<uint8_t* const*>(worker_ctx) != hot.manager) {
+        if (!BuildWorkerHotContext(worker_ctx, hot)) {
+            return g_orig_try_pop(worker_ctx, out_task);
+        }
     }
 
-    const uint32_t idx = (prio == 2) ? 0u : ((prio == 0) ? 2u : 1u);
-    auto* lane       = mgr + 0x100 + static_cast<size_t>(idx) * 0x2C0u;
-    auto* local_q    = w + 0x100;
-    auto* global_hdr = *reinterpret_cast<uint8_t**>(lane + 0x298);
-    auto* global_q   = global_hdr ? (global_hdr + 0x80) : nullptr;
-
-    const auto* stop_flag  = reinterpret_cast<const volatile uint8_t*>(w + 0x13);
-    const auto* active_run = reinterpret_cast<const volatile int32_t*>(lane + 0x40);
-    const auto* loc_head   = reinterpret_cast<const volatile int32_t*>(local_q);
-    const auto* loc_tail   = reinterpret_cast<const volatile int32_t*>(local_q + 0x40);
-    const auto* glob_head  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q) : nullptr;
-    const auto* glob_tail  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q + 0x40) : nullptr;
+    const int32_t prio = hot.priority;
+    const uint32_t idx = hot.lane_index;
+    auto* const lane = hot.lane;
+    auto* const local_q = hot.local_queue;
+    auto* const global_q = hot.global_queue;
+    const auto* const stop_flag = hot.stop_flag;
+    const auto* const active_run = hot.active_run;
+    const auto* const loc_head = hot.local_head;
+    const auto* const loc_tail = hot.local_tail;
+    const auto* const glob_head = hot.global_head;
+    const auto* const glob_tail = hot.global_tail;
 
     auto cascade_wake_if_more_work = [&]() noexcept {
         const int32_t rem = QueuedItemCount(loc_head, loc_tail) +
@@ -342,11 +411,15 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         if (!g_fast_pop_enabled) return false;
         *out_task = nullptr;
         bool popped = false;
+        PrefetchQueueControl(local_q);
         if (HasQueuedItems(loc_head, loc_tail)) {
             popped = (g_fn_localq_try_pop(local_q, out_task) != 0u);
         }
-        if (!popped && global_q && HasQueuedItems(glob_head, glob_tail)) {
-            popped = (g_fn_globalq_try_pop(global_q, out_task) != 0u);
+        if (!popped && global_q) {
+            PrefetchQueueControl(global_q);
+            if (HasQueuedItems(glob_head, glob_tail)) {
+                popped = (g_fn_globalq_try_pop(global_q, out_task) != 0u);
+            }
         }
         if (!popped) return false;
 
@@ -714,7 +787,10 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
             g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    return g_orig_worker_entry(worker_ctx);
+    (void)BuildWorkerHotContext(worker_ctx, t_worker_hot);
+    const uint64_t result = g_orig_worker_entry(worker_ctx);
+    t_worker_hot = {};
+    return result;
 }
 
 }
