@@ -116,6 +116,8 @@ struct WorkerHotContext {
     uint8_t* manager = nullptr;
     uint8_t* lane = nullptr;
     uint8_t* local_queue = nullptr;
+    uint8_t* global_header = nullptr;
+    uint8_t** global_header_slot = nullptr;
     uint8_t* global_queue = nullptr;
     const volatile uint8_t* stop_flag = nullptr;
     const volatile int32_t* active_run = nullptr;
@@ -149,7 +151,8 @@ bool BuildWorkerHotContext(const void* worker_ctx, WorkerHotContext& out) noexce
         (priority == 2) ? 0u : ((priority == 0) ? 2u : 1u);
     auto* const lane = manager + 0x100u + static_cast<size_t>(lane_index) * 0x2C0u;
     auto* const local_queue = worker + 0x100u;
-    auto* const global_header = *reinterpret_cast<uint8_t**>(lane + 0x298u);
+    auto* const global_header_slot = reinterpret_cast<uint8_t**>(lane + 0x298u);
+    auto* const global_header = *global_header_slot;
     auto* const global_queue = global_header ? (global_header + 0x80u) : nullptr;
 
     out = {};
@@ -157,6 +160,8 @@ bool BuildWorkerHotContext(const void* worker_ctx, WorkerHotContext& out) noexce
     out.manager = manager;
     out.lane = lane;
     out.local_queue = local_queue;
+    out.global_header = global_header;
+    out.global_header_slot = global_header_slot;
     out.global_queue = global_queue;
     out.stop_flag = reinterpret_cast<const volatile uint8_t*>(worker + 0x13u);
     out.active_run = reinterpret_cast<const volatile int32_t*>(lane + 0x40u);
@@ -416,7 +421,8 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
     WorkerHotContext& hot = t_worker_hot;
     if (!hot.ready || hot.worker_ctx != worker_ctx ||
-        *reinterpret_cast<uint8_t* const*>(worker_ctx) != hot.manager) {
+        *reinterpret_cast<uint8_t* const*>(worker_ctx) != hot.manager ||
+        (hot.global_header_slot && *hot.global_header_slot != hot.global_header)) {
         if (!BuildWorkerHotContext(worker_ctx, hot)) {
             return g_orig_try_pop(worker_ctx, out_task);
         }
@@ -1133,6 +1139,8 @@ bool RunThreadPoolUnitTests() {
             hot.lane_index == 1u &&
             hot.priority == priority_normal &&
             hot.local_queue == fake_worker + 0x100u &&
+            hot.global_header == fake_global_header &&
+            hot.global_header_slot == reinterpret_cast<uint8_t**>(normal_lane + 0x298u) &&
             hot.global_queue == fake_global_header + 0x80u &&
             hot.stop_flag == reinterpret_cast<const volatile uint8_t*>(fake_worker + 0x13u) &&
             hot.active_run == reinterpret_cast<const volatile int32_t*>(normal_lane + 0x40u);
