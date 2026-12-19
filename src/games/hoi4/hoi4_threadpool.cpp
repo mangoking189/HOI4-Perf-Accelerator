@@ -106,6 +106,12 @@ inline void PrefetchQueueControl(const uint8_t* queue) noexcept {
     _mm_prefetch(reinterpret_cast<const char*>(queue + 0x40u), _MM_HINT_T0);
 }
 
+inline void PrefetchTaskBody(const void* task) noexcept {
+    if (task) {
+        _mm_prefetch(reinterpret_cast<const char*>(task), _MM_HINT_T0);
+    }
+}
+
 thread_local bool     t_is_ecore_worker = false;
 thread_local uint64_t t_last_work_tsc   = 0ULL;
 
@@ -489,6 +495,9 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         }
         if (!popped) return false;
 
+        // Start bringing the task object into cache while we account for the
+        // pop and wake another worker; the worker body is the next consumer.
+        PrefetchTaskBody(*out_task);
         IncTlsBatched<&g_fast_pop_hits>();
         RecordPoolWorkTimestamp(__rdtsc());
         cascade_wake_if_more_work();
@@ -539,6 +548,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
     const uint8_t keep = g_orig_try_pop(worker_ctx, out_task);
     if (keep && *out_task != nullptr) {
+        PrefetchTaskBody(*out_task);
         RecordPoolWorkTimestamp(__rdtsc());
         if (g_cfg.worker_wake_cascade) {
             cascade_wake_if_more_work();
