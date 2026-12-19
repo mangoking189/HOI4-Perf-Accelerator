@@ -307,25 +307,62 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
                                int32_t count,
                                FnWorkerWakeSlot wake_fn) noexcept {
     if (!slots || num_slots <= 0 || count <= 0 || !wake_fn) return 0;
-    const int32_t target = (count >= num_slots) ? num_slots : count;
-    int32_t woken = 0;
 
-    for (int32_t i = 0; i < num_slots && woken < target; ++i) {
-        uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
-        if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
-            wake_fn(slot);
-            ++woken;
-        }
-    }
-
-    if (woken < target) {
+    // Preserve the generic two-pass path for any future lane larger than the
+    // worker-count bound used by the HOI4 task manager today.
+    constexpr int32_t kMaxCachedSlots = 256;
+    if (num_slots > kMaxCachedSlots) {
+        const int32_t target = (count >= num_slots) ? num_slots : count;
+        int32_t woken = 0;
         for (int32_t i = 0; i < num_slots && woken < target; ++i) {
-            uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
-            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+            uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
                 wake_fn(slot);
                 ++woken;
             }
         }
+        if (woken < target) {
+            for (int32_t i = 0; i < num_slots && woken < target; ++i) {
+                uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+                if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+                    wake_fn(slot);
+                    ++woken;
+                }
+            }
+        }
+        return woken;
+    }
+
+    const int32_t target = (count >= num_slots) ? num_slots : count;
+    uint16_t fallback_slots[kMaxCachedSlots]{};
+    int32_t fallback_count = 0;
+    int32_t woken = 0;
+
+    // Wake sleeping workers in one pass and remember fallback candidates. If
+    // too few workers are sleeping, only the saved candidates are revisited.
+    for (int32_t i = 0; i < num_slots && woken < target; ++i) {
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
+
+        uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+        const uint8_t state =
+            *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        if (state == 1u) {
+            wake_fn(slot);
+            ++woken;
+        } else if (state != 2u) {
+            fallback_slots[fallback_count++] = static_cast<uint16_t>(i);
+        }
+    }
+
+    for (int32_t i = 0; i < fallback_count && woken < target; ++i) {
+        uint8_t* const slot =
+            slots + static_cast<size_t>(fallback_slots[i]) * 0xA0u;
+        wake_fn(slot);
+        ++woken;
     }
     return woken;
 }
