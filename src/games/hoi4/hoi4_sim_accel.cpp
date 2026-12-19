@@ -8041,7 +8041,7 @@ struct NavalZonesTls {
 };
 thread_local NavalZonesTls t_naval_zones_tls;
 
-uint16_t NextNavalZonesEpoch(NavalZonesTls& tls, size_t region_count) noexcept {
+uint16_t NextNavalZonesEpoch(NavalZonesTls& tls) noexcept {
     uint16_t next = static_cast<uint16_t>(tls.marker_epoch + 1u);
     if (next == 0u) {
         // Clear only on 16-bit wrap; normal rebuilds avoid the two O(N) clears.
@@ -8091,7 +8091,7 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
     uint16_t* const seen_reg_epoch = tls.seen_reg_epoch.data();
     uint16_t* const queued_avoid_epoch = tls.queued_avoid_epoch.data();
     int32_t* const seed_regs = tls.seed_regs.data();
-    const uint16_t marker_epoch = NextNavalZonesEpoch(tls, nr);
+    const uint16_t marker_epoch = NextNavalZonesEpoch(tls);
 
     // Keep result arrays initialized because they are passed to the verified
     // scatter-diff path; only the private boolean work flags use epochs.
@@ -12016,10 +12016,10 @@ bool RunSimAccelUnitTests() {
         NavalZonesTls markers{};
         markers.seen_reg_epoch.resize(10u);
         markers.queued_avoid_epoch.resize(10u);
-        const uint16_t e1 = NextNavalZonesEpoch(markers, 8u);
+        const uint16_t e1 = NextNavalZonesEpoch(markers);
         markers.seen_reg_epoch[2] = e1;
         markers.queued_avoid_epoch[5] = e1;
-        const uint16_t e2 = NextNavalZonesEpoch(markers, 8u);
+        const uint16_t e2 = NextNavalZonesEpoch(markers);
         if (e1 == 0u || e2 == e1 ||
             markers.seen_reg_epoch[2] == e2 ||
             markers.queued_avoid_epoch[5] == e2) {
@@ -12030,7 +12030,7 @@ bool RunSimAccelUnitTests() {
         markers.marker_epoch = 0xFFFFu;
         std::fill(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(), 7u);
         std::fill(markers.queued_avoid_epoch.begin(), markers.queued_avoid_epoch.end(), 9u);
-        const uint16_t wrapped = NextNavalZonesEpoch(markers, 8u);
+        const uint16_t wrapped = NextNavalZonesEpoch(markers);
         const bool cleared =
             wrapped == 1u &&
             std::all_of(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(),
