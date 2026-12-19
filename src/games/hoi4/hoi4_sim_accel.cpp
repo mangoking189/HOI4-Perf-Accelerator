@@ -8115,9 +8115,9 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         if (tls.port_nodes.capacity() < node_hint) tls.port_nodes.reserve(node_hint);
         const uint8_t* cur = nodes_base;
         const uint8_t* const end = cur + static_cast<int64_t>(node_cnt) * 0xE8LL;
-        for (; cur != end; cur += 0xE8) {
-            if ((static_cast<size_t>(cur - nodes_base) / 0xE8u & 3u) == 0u &&
-                cur + 0xE8u * 4u < end) {
+        size_t node_index = 0u;
+        for (; cur != end; cur += 0xE8, ++node_index) {
+            if ((node_index & 3u) == 0u && (node_index + 4u) < node_hint) {
                 _mm_prefetch(reinterpret_cast<const char*>(cur + 0xE8u * 4u), _MM_HINT_T0);
             }
             const int32_t t = *reinterpret_cast<const int32_t*>(cur + 8);
