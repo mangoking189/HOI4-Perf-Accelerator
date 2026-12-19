@@ -53,6 +53,7 @@ they are not additional INI toggles or placeholder hooks.
 34. Prefetch upcoming adjacency pointer entries in the naval-zone BFS.
 35. Prefetch upcoming adjacency pointer entries in the avoid-zone traversal.
 36. Prefetch the diplomacy relation-pointer array while collecting allies.
+37. Prefetch the task object immediately after a successful local/global queue pop, overlapping its cache fill with scheduler accounting and worker wake work.
 
 The actual `zone_id` and `avoid_zone` result arrays remain initialized to
 `-1`, because they are passed to the existing scatter-diff implementation and
