@@ -8046,9 +8046,9 @@ uint16_t NextNavalZonesEpoch(NavalZonesTls& tls, size_t region_count) noexcept {
     if (next == 0u) {
         // Clear only on 16-bit wrap; normal rebuilds avoid the two O(N) clears.
         std::fill(tls.seen_reg_epoch.begin(),
-                  tls.seen_reg_epoch.begin() + region_count, 0u);
+                  tls.seen_reg_epoch.end(), 0u);
         std::fill(tls.queued_avoid_epoch.begin(),
-                  tls.queued_avoid_epoch.begin() + region_count, 0u);
+                  tls.queued_avoid_epoch.end(), 0u);
         next = 1u;
     }
     tls.marker_epoch = next;
@@ -12014,8 +12014,8 @@ static uint32_t __fastcall FakeDlcMaskFn() { return 0x05u; }
 bool RunSimAccelUnitTests() {
     {
         NavalZonesTls markers{};
-        markers.seen_reg_epoch.resize(8u);
-        markers.queued_avoid_epoch.resize(8u);
+        markers.seen_reg_epoch.resize(10u);
+        markers.queued_avoid_epoch.resize(10u);
         const uint16_t e1 = NextNavalZonesEpoch(markers, 8u);
         markers.seen_reg_epoch[2] = e1;
         markers.queued_avoid_epoch[5] = e1;
