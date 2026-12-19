@@ -579,29 +579,43 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     const uint64_t chunk100 = 100ULL * tpu;
 
     if (eng::waitpkg::SpinHoldWithWaitpkg(
-            state_ptr, p1_end, chunk25, use_waitpkg, 1u  ,
+            state_ptr, p1_end, chunk25, use_waitpkg, 1u,
             [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
         IncTlsBatched<&g_wait_spin_hits>();
         return;
     }
 
+    uint32_t waitpkg_rounds = 0u;
+    const uint32_t pause_batch = active ? 64u : 32u;
     while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
-        IncTlsBatched<&g_wait_yield_loops>();
-        SwitchToThread();
-        if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
         const uint64_t now = __rdtsc();
         if (static_cast<int64_t>(now - p2_end) >= 0) break;
+
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             const uint64_t next_chunk = now + chunk25;
-            const uint64_t dl = (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
+            const uint64_t dl =
+                (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
             (void)_umwait(1u, dl);
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
+
+            // WAITPKG already provides a bounded wait. Yield once per four
+            // intervals instead of paying a scheduler transition each round.
+            if ((++waitpkg_rounds & 3u) == 0u) {
+                IncTlsBatched<&g_wait_yield_loops>();
+                SwitchToThread();
+            }
         } else {
-            for (int i = 0; i < 16; ++i) {
+            // Short task waits are common: poll in a tight PAUSE batch before
+            // entering the OS scheduler. Active simulation gets a longer batch
+            // to avoid waking the main thread while workers are about to finish.
+            for (uint32_t i = 0; i < pause_batch; ++i) {
                 _mm_pause();
                 if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             }
+            IncTlsBatched<&g_wait_yield_loops>();
+            SwitchToThread();
         }
     }
 
@@ -610,19 +624,24 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            (void)_umwait(0u  , __rdtsc() + chunk100);
+            (void)_umwait(0u, __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             if ((++rounds & 3u) == 0u) {
                 IncTlsBatched<&g_wait_yield_loops>();
                 SwitchToThread();
             }
         } else {
+            // Avoid repeated SwitchToThread calls in the long-wait fallback.
+            // Poll first so task completion does not need a full scheduler wake.
+            for (uint32_t i = 0; i < 128u; ++i) {
+                _mm_pause();
+                if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
+            }
             IncTlsBatched<&g_wait_yield_loops>();
             SwitchToThread();
         }
     }
 }
-
 void __fastcall DetourTaskWait(const void* task) {
     IncTlsBatched<&g_wait_calls>();
     if (!task) return;
