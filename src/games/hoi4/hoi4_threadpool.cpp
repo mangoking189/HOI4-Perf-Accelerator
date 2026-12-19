@@ -100,8 +100,88 @@ inline int32_t QueuedItemCount(const volatile int32_t* head, const volatile int3
     return (diff > 1024) ? 1024 : diff;
 }
 
+inline void PrefetchQueueControl(const uint8_t* queue) noexcept {
+    if (!queue) return;
+    _mm_prefetch(reinterpret_cast<const char*>(queue), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(queue + 0x40u), _MM_HINT_T0);
+}
+
+inline void PrefetchTaskBody(const void* task) noexcept {
+    if (task) {
+        _mm_prefetch(reinterpret_cast<const char*>(task), _MM_HINT_T0);
+    }
+}
+
 thread_local bool     t_is_ecore_worker = false;
 thread_local uint64_t t_last_work_tsc   = 0ULL;
+
+// Worker contexts live for a task-manager worker's lifetime. Cache its queue
+// view once rather than rebuilding the same pointer chain for every task pop.
+struct WorkerHotContext {
+    const void* worker_ctx = nullptr;
+    uint8_t* manager = nullptr;
+    uint8_t* lane = nullptr;
+    uint8_t* local_queue = nullptr;
+    uint8_t* global_header = nullptr;
+    uint8_t** global_header_slot = nullptr;
+    uint8_t* global_queue = nullptr;
+    const volatile uint8_t* stop_flag = nullptr;
+    const volatile int32_t* active_run = nullptr;
+    const volatile int32_t* local_head = nullptr;
+    const volatile int32_t* local_tail = nullptr;
+    const volatile int32_t* global_head = nullptr;
+    const volatile int32_t* global_tail = nullptr;
+    int32_t priority = -1;
+    uint32_t lane_index = 0u;
+    bool ready = false;
+};
+
+thread_local WorkerHotContext t_worker_hot{};
+
+bool BuildWorkerHotContext(const void* worker_ctx, WorkerHotContext& out) noexcept {
+    if (!worker_ctx || g_off_worker_prio == 0u) {
+        out = {};
+        return false;
+    }
+
+    auto* const worker = reinterpret_cast<uint8_t*>(const_cast<void*>(worker_ctx));
+    auto* const manager = *reinterpret_cast<uint8_t**>(worker);
+    const int32_t priority =
+        *reinterpret_cast<const int32_t*>(worker + g_off_worker_prio);
+    if (!manager || priority < 0 || priority > 2) {
+        out = {};
+        return false;
+    }
+
+    const uint32_t lane_index =
+        (priority == 2) ? 0u : ((priority == 0) ? 2u : 1u);
+    auto* const lane = manager + 0x100u + static_cast<size_t>(lane_index) * 0x2C0u;
+    auto* const local_queue = worker + 0x100u;
+    auto* const global_header_slot = reinterpret_cast<uint8_t**>(lane + 0x298u);
+    auto* const global_header = *global_header_slot;
+    auto* const global_queue = global_header ? (global_header + 0x80u) : nullptr;
+
+    out = {};
+    out.worker_ctx = worker_ctx;
+    out.manager = manager;
+    out.lane = lane;
+    out.local_queue = local_queue;
+    out.global_header = global_header;
+    out.global_header_slot = global_header_slot;
+    out.global_queue = global_queue;
+    out.stop_flag = reinterpret_cast<const volatile uint8_t*>(worker + 0x13u);
+    out.active_run = reinterpret_cast<const volatile int32_t*>(lane + 0x40u);
+    out.local_head = reinterpret_cast<const volatile int32_t*>(local_queue);
+    out.local_tail = reinterpret_cast<const volatile int32_t*>(local_queue + 0x40u);
+    out.global_head = global_queue
+        ? reinterpret_cast<const volatile int32_t*>(global_queue) : nullptr;
+    out.global_tail = global_queue
+        ? reinterpret_cast<const volatile int32_t*>(global_queue + 0x40u) : nullptr;
+    out.priority = priority;
+    out.lane_index = lane_index;
+    out.ready = true;
+    return true;
+}
 
 std::atomic<uint32_t> g_pinned_perf{0};
 std::atomic<uint32_t> g_pinned_eff{0};
@@ -150,6 +230,11 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const uint8_t* slots = *reinterpret_cast<const uint8_t* const*>(lane);
     if (!slots) return false;
     for (int32_t i = 0; i < count; ++i) {
+        if ((i & 3) == 0 && (i + 4) < count) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
         if (*reinterpret_cast<const volatile uint8_t*>(
                 slots + static_cast<size_t>(i) * 0xA0u + 0x98u) == 1u) {
             return true;
@@ -166,7 +251,12 @@ int32_t WakeWorkerMode0Bounded(uint8_t* slots,
     int32_t first_active = -1;
 
     for (int32_t i = 0; i < num_slots; ++i) {
-        uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
+        uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
         if (st == 1u) {
             wake_fn(slot);
@@ -196,6 +286,11 @@ int32_t CascadeWakeDemandBounded(uint8_t* slots,
     int32_t sleep_cnt = 0;
 
     for (int32_t i = 0; i < num_slots; ++i) {
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
         uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
         if (st == 2u) {
@@ -238,24 +333,67 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
                                int32_t count,
                                FnWorkerWakeSlot wake_fn) noexcept {
     if (!slots || num_slots <= 0 || count <= 0 || !wake_fn) return 0;
-    const int32_t target = (count >= num_slots) ? num_slots : count;
-    int32_t woken = 0;
 
-    for (int32_t i = 0; i < num_slots && woken < target; ++i) {
-        uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
-        if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
-            wake_fn(slot);
-            ++woken;
-        }
-    }
-
-    if (woken < target) {
+    // Preserve the generic two-pass path for any future lane larger than the
+    // worker-count bound used by the HOI4 task manager today.
+    constexpr int32_t kMaxCachedSlots = 256;
+    if (num_slots > kMaxCachedSlots) {
+        const int32_t target = (count >= num_slots) ? num_slots : count;
+        int32_t woken = 0;
         for (int32_t i = 0; i < num_slots && woken < target; ++i) {
-            uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
-            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+            uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
                 wake_fn(slot);
                 ++woken;
             }
+        }
+        if (woken < target) {
+            for (int32_t i = 0; i < num_slots && woken < target; ++i) {
+                uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+                if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+                    wake_fn(slot);
+                    ++woken;
+                }
+            }
+        }
+        return woken;
+    }
+
+    const int32_t target = (count >= num_slots) ? num_slots : count;
+    uint8_t fallback_slots[kMaxCachedSlots];
+    int32_t fallback_count = 0;
+    int32_t woken = 0;
+
+    // Wake sleeping workers in one pass and remember fallback candidates. If
+    // too few workers are sleeping, only the saved candidates are revisited.
+    for (int32_t i = 0; i < num_slots && woken < target; ++i) {
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
+
+        uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
+        const auto* const state_ptr =
+            reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        const uint8_t state = *state_ptr;
+        if (state == 1u) {
+            wake_fn(slot);
+            ++woken;
+            if (*state_ptr != 2u) {
+                fallback_slots[fallback_count++] = static_cast<uint8_t>(i);
+            }
+        } else if (state != 2u) {
+            fallback_slots[fallback_count++] = static_cast<uint8_t>(i);
+        }
+    }
+
+    for (int32_t i = 0; i < fallback_count && woken < target; ++i) {
+        uint8_t* const slot =
+            slots + static_cast<size_t>(fallback_slots[i]) * 0xA0u;
+        if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+            wake_fn(slot);
+            ++woken;
         }
     }
     return woken;
@@ -293,27 +431,30 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         return g_orig_try_pop(worker_ctx, out_task);
     }
 
-    auto* w = reinterpret_cast<uint8_t*>(worker_ctx);
-    auto* mgr = *reinterpret_cast<uint8_t**>(w);
-    const int32_t prio = *reinterpret_cast<const int32_t*>(w + g_off_worker_prio);
-    if (!mgr || prio < 0 || prio > 2) {
-        return g_orig_try_pop(worker_ctx, out_task);
+    WorkerHotContext& hot = t_worker_hot;
+    if (!hot.ready || hot.worker_ctx != worker_ctx ||
+        *reinterpret_cast<uint8_t* const*>(worker_ctx) != hot.manager ||
+        (hot.global_header_slot && *hot.global_header_slot != hot.global_header)) {
+        if (!BuildWorkerHotContext(worker_ctx, hot)) {
+            return g_orig_try_pop(worker_ctx, out_task);
+        }
     }
 
-    const uint32_t idx = (prio == 2) ? 0u : ((prio == 0) ? 2u : 1u);
-    auto* lane       = mgr + 0x100 + static_cast<size_t>(idx) * 0x2C0u;
-    auto* local_q    = w + 0x100;
-    auto* global_hdr = *reinterpret_cast<uint8_t**>(lane + 0x298);
-    auto* global_q   = global_hdr ? (global_hdr + 0x80) : nullptr;
-
-    const auto* stop_flag  = reinterpret_cast<const volatile uint8_t*>(w + 0x13);
-    const auto* active_run = reinterpret_cast<const volatile int32_t*>(lane + 0x40);
-    const auto* loc_head   = reinterpret_cast<const volatile int32_t*>(local_q);
-    const auto* loc_tail   = reinterpret_cast<const volatile int32_t*>(local_q + 0x40);
-    const auto* glob_head  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q) : nullptr;
-    const auto* glob_tail  = global_q ? reinterpret_cast<const volatile int32_t*>(global_q + 0x40) : nullptr;
+    const int32_t prio = hot.priority;
+    const uint32_t idx = hot.lane_index;
+    auto* const lane = hot.lane;
+    auto* const local_q = hot.local_queue;
+    auto* const global_q = hot.global_queue;
+    const auto* const stop_flag = hot.stop_flag;
+    const auto* const active_run = hot.active_run;
+    const auto* const loc_head = hot.local_head;
+    const auto* const loc_tail = hot.local_tail;
+    const auto* const glob_head = hot.global_head;
+    const auto* const glob_tail = hot.global_tail;
 
     auto cascade_wake_if_more_work = [&]() noexcept {
+        PrefetchQueueControl(local_q);
+        if (global_q) PrefetchQueueControl(global_q);
         const int32_t rem = QueuedItemCount(loc_head, loc_tail) +
                             (glob_head ? QueuedItemCount(glob_head, glob_tail) : 0);
         if (rem <= 0) return;
@@ -342,14 +483,21 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         if (!g_fast_pop_enabled) return false;
         *out_task = nullptr;
         bool popped = false;
+        PrefetchQueueControl(local_q);
         if (HasQueuedItems(loc_head, loc_tail)) {
             popped = (g_fn_localq_try_pop(local_q, out_task) != 0u);
         }
-        if (!popped && global_q && HasQueuedItems(glob_head, glob_tail)) {
-            popped = (g_fn_globalq_try_pop(global_q, out_task) != 0u);
+        if (!popped && global_q) {
+            PrefetchQueueControl(global_q);
+            if (HasQueuedItems(glob_head, glob_tail)) {
+                popped = (g_fn_globalq_try_pop(global_q, out_task) != 0u);
+            }
         }
         if (!popped) return false;
 
+        // Start bringing the task object into cache while we account for the
+        // pop and wake another worker; the worker body is the next consumer.
+        PrefetchTaskBody(*out_task);
         IncTlsBatched<&g_fast_pop_hits>();
         RecordPoolWorkTimestamp(__rdtsc());
         cascade_wake_if_more_work();
@@ -400,6 +548,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
     const uint8_t keep = g_orig_try_pop(worker_ctx, out_task);
     if (keep && *out_task != nullptr) {
+        PrefetchTaskBody(*out_task);
         RecordPoolWorkTimestamp(__rdtsc());
         if (g_cfg.worker_wake_cascade) {
             cascade_wake_if_more_work();
@@ -469,29 +618,43 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     const uint64_t chunk100 = 100ULL * tpu;
 
     if (eng::waitpkg::SpinHoldWithWaitpkg(
-            state_ptr, p1_end, chunk25, use_waitpkg, 1u  ,
+            state_ptr, p1_end, chunk25, use_waitpkg, 1u,
             [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
         IncTlsBatched<&g_wait_spin_hits>();
         return;
     }
 
+    uint32_t waitpkg_rounds = 0u;
+    const uint32_t pause_batch = active ? 64u : 32u;
     while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
-        IncTlsBatched<&g_wait_yield_loops>();
-        SwitchToThread();
-        if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
         const uint64_t now = __rdtsc();
         if (static_cast<int64_t>(now - p2_end) >= 0) break;
+
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             const uint64_t next_chunk = now + chunk25;
-            const uint64_t dl = (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
+            const uint64_t dl =
+                (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
             (void)_umwait(1u, dl);
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
+
+            // WAITPKG already provides a bounded wait. Yield once per four
+            // intervals instead of paying a scheduler transition each round.
+            if ((++waitpkg_rounds & 3u) == 0u) {
+                IncTlsBatched<&g_wait_yield_loops>();
+                SwitchToThread();
+            }
         } else {
-            for (int i = 0; i < 16; ++i) {
+            // Short task waits are common: poll in a tight PAUSE batch before
+            // entering the OS scheduler. Active simulation gets a longer batch
+            // to avoid waking the main thread while workers are about to finish.
+            for (uint32_t i = 0; i < pause_batch; ++i) {
                 _mm_pause();
                 if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             }
+            IncTlsBatched<&g_wait_yield_loops>();
+            SwitchToThread();
         }
     }
 
@@ -500,19 +663,24 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            (void)_umwait(0u  , __rdtsc() + chunk100);
+            (void)_umwait(0u, __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             if ((++rounds & 3u) == 0u) {
                 IncTlsBatched<&g_wait_yield_loops>();
                 SwitchToThread();
             }
         } else {
+            // Avoid repeated SwitchToThread calls in the long-wait fallback.
+            // Poll first so task completion does not need a full scheduler wake.
+            for (uint32_t i = 0; i < 128u; ++i) {
+                _mm_pause();
+                if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
+            }
             IncTlsBatched<&g_wait_yield_loops>();
             SwitchToThread();
         }
     }
 }
-
 void __fastcall DetourTaskWait(const void* task) {
     IncTlsBatched<&g_wait_calls>();
     if (!task) return;
@@ -714,7 +882,10 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
             g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    return g_orig_worker_entry(worker_ctx);
+    (void)BuildWorkerHotContext(worker_ctx, t_worker_hot);
+    const uint64_t result = g_orig_worker_entry(worker_ctx);
+    t_worker_hot = {};
+    return result;
 }
 
 }
@@ -957,6 +1128,62 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
 }
 
 bool RunThreadPoolUnitTests() {
+    {
+        const uint32_t saved_worker_prio_off = g_off_worker_prio;
+        g_off_worker_prio = 0x40u;
+
+        alignas(16) uint8_t fake_manager[0xA00]{};
+        alignas(16) uint8_t fake_worker[0x180]{};
+        alignas(16) uint8_t fake_global_header[0x180]{};
+        uint8_t* manager_ptr = fake_manager;
+        std::memcpy(fake_worker, &manager_ptr, sizeof(manager_ptr));
+        const int32_t priority_normal = 1;
+        std::memcpy(fake_worker + 0x40u, &priority_normal, sizeof(priority_normal));
+
+        auto* const normal_lane = fake_manager + 0x100u + 0x2C0u;
+        uint8_t* global_header_ptr = fake_global_header;
+        std::memcpy(normal_lane + 0x298u, &global_header_ptr, sizeof(global_header_ptr));
+
+        WorkerHotContext hot{};
+        const bool built = BuildWorkerHotContext(fake_worker, hot);
+        const bool layout_ok =
+            built &&
+            hot.ready &&
+            hot.worker_ctx == fake_worker &&
+            hot.manager == fake_manager &&
+            hot.lane == normal_lane &&
+            hot.lane_index == 1u &&
+            hot.priority == priority_normal &&
+            hot.local_queue == fake_worker + 0x100u &&
+            hot.global_header == fake_global_header &&
+            hot.global_header_slot == reinterpret_cast<uint8_t**>(normal_lane + 0x298u) &&
+            hot.global_queue == fake_global_header + 0x80u &&
+            hot.stop_flag == reinterpret_cast<const volatile uint8_t*>(fake_worker + 0x13u) &&
+            hot.active_run == reinterpret_cast<const volatile int32_t*>(normal_lane + 0x40u);
+
+        const int32_t priority_low = 0;
+        std::memcpy(fake_worker + 0x40u, &priority_low, sizeof(priority_low));
+        const bool low_ok = BuildWorkerHotContext(fake_worker, hot) &&
+                            hot.lane_index == 2u &&
+                            hot.lane == fake_manager + 0x100u + 2u * 0x2C0u;
+
+        const int32_t priority_high = 2;
+        std::memcpy(fake_worker + 0x40u, &priority_high, sizeof(priority_high));
+        const bool high_ok = BuildWorkerHotContext(fake_worker, hot) &&
+                             hot.lane_index == 0u &&
+                             hot.lane == fake_manager + 0x100u;
+
+        const int32_t priority_invalid = 3;
+        std::memcpy(fake_worker + 0x40u, &priority_invalid, sizeof(priority_invalid));
+        const bool invalid_rejected = !BuildWorkerHotContext(fake_worker, hot);
+        g_off_worker_prio = saved_worker_prio_off;
+
+        if (!layout_ok || !low_ok || !high_ok || !invalid_rejected) {
+            printf("[FAIL] WorkerHotContext layout/priority mapping\n");
+            return false;
+        }
+    }
+
     constexpr int32_t kW = 6;
     alignas(16) uint8_t slots_mem[kW * 0xA0u]{};
     static int32_t s_wake_order[16]{};

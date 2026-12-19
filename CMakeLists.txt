@@ -10,12 +10,43 @@ endif()
 set(OUT_DIR "${CMAKE_SOURCE_DIR}/src/build")
 set(PDX_PGO_MODE "OFF" CACHE STRING "Optional MSVC PGO mode: OFF|GEN|USE")
 set_property(CACHE PDX_PGO_MODE PROPERTY STRINGS OFF GEN USE)
+set(PDX_LTCG_MODE "ON" CACHE STRING "Enable Release interprocedural optimization/LTCG: ON|OFF")
+set_property(CACHE PDX_LTCG_MODE PROPERTY STRINGS ON OFF)
+
+# Enable whole-program optimization before adding SDK/third-party subdirectories.
+# This lets MSVC optimize across the plugin and its statically linked dependencies,
+# rather than only within individual .cpp files. PGO's /LTCG:PGI|PGO mode takes
+# precedence when explicitly requested.
+if(MSVC)
+    string(TOUPPER "${PDX_PGO_MODE}" _PDX_PGO_MODE_UP)
+    string(TOUPPER "${PDX_LTCG_MODE}" _PDX_LTCG_MODE_UP)
+    set(_PDX_VALID_PGO_MODES OFF GEN USE)
+    if(NOT _PDX_PGO_MODE_UP IN_LIST _PDX_VALID_PGO_MODES)
+        message(FATAL_ERROR "PDX_PGO_MODE must be OFF, GEN, or USE (got '${PDX_PGO_MODE}')")
+    endif()
+    if(NOT _PDX_LTCG_MODE_UP STREQUAL "ON" AND NOT _PDX_LTCG_MODE_UP STREQUAL "OFF")
+        message(FATAL_ERROR "PDX_LTCG_MODE must be ON or OFF (got '${PDX_LTCG_MODE}')")
+    endif()
+
+    if(_PDX_PGO_MODE_UP STREQUAL "OFF" AND _PDX_LTCG_MODE_UP STREQUAL "ON")
+        include(CheckIPOSupported)
+        check_ipo_supported(RESULT _PDX_IPO_SUPPORTED OUTPUT _PDX_IPO_ERROR LANGUAGES C CXX)
+        if(_PDX_IPO_SUPPORTED)
+            set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+            message(STATUS "[HOI4 Perf] Release LTCG enabled for plugin, SDKs, and static dependencies")
+        else()
+            message(WARNING "[HOI4 Perf] Release LTCG unavailable; continuing without IPO: ${_PDX_IPO_ERROR}")
+        endif()
+    elseif(_PDX_PGO_MODE_UP STREQUAL "OFF")
+        message(STATUS "[HOI4 Perf] Release LTCG disabled by PDX_LTCG_MODE=OFF")
+    endif()
+endif()
 
 # Shared baseline x86-64 C++20 compiler flags (NEVER add /arch:AVX2 or /fp:fast here!)
 add_library(perf_baseline_opts INTERFACE)
 target_compile_features(perf_baseline_opts INTERFACE cxx_std_20)
 target_compile_options(perf_baseline_opts INTERFACE
-    /nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise
+    /nologo /O2 /Oi /Gy /Gw /Zc:inline /W4 /wd4324 /utf-8 /EHsc /fp:precise
 )
 
 # ==============================================================================
@@ -81,6 +112,9 @@ target_link_libraries(hoi4_perf_accel PRIVATE
 )
 target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
 if(MSVC)
+    target_link_options(hoi4_perf_accel PRIVATE
+        "$<$<CONFIG:Release>:/OPT:REF>"
+    )
     string(TOUPPER "${PDX_PGO_MODE}" _PDX_PGO_MODE_UP)
     if(_PDX_PGO_MODE_UP STREQUAL "GEN")
         target_compile_options(hoi4_perf_accel PRIVATE /GL)
@@ -129,6 +163,11 @@ target_link_libraries(test_hoi4_offline PRIVATE
     mimalloc_static zlibstatic libdeflate_static
     advapi32 psapi user32
 )
+if(MSVC)
+    target_link_options(test_hoi4_offline PRIVATE
+        "$<$<CONFIG:Release>:/OPT:REF>"
+    )
+endif()
 set_target_properties(test_hoi4_offline PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
 )

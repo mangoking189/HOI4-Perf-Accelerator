@@ -8025,8 +8025,8 @@ static_assert(offsetof(SNavalPassContext, field60)     == 0x60);
 struct NavalZonesTls {
     std::vector<int16_t>          zone_id;
     std::vector<int16_t>          avoid_zone;
-    std::vector<uint8_t>          seen_reg;
-    std::vector<uint8_t>          queued_avoid;
+    std::vector<uint16_t>         seen_reg_epoch;
+    std::vector<uint16_t>         queued_avoid_epoch;
     std::vector<int32_t>          seed_regs;
     std::vector<NavalPortKey16>   ports;
     struct PortNode8 {
@@ -8037,8 +8037,23 @@ struct NavalZonesTls {
     std::vector<PairU32I32>       allies;
     std::vector<const uint8_t*>   work_q;
     std::vector<NavalAvoidSeed16> avoid_seeds;
+    uint16_t marker_epoch = 0u;
 };
 thread_local NavalZonesTls t_naval_zones_tls;
+
+uint16_t NextNavalZonesEpoch(NavalZonesTls& tls) noexcept {
+    uint16_t next = static_cast<uint16_t>(tls.marker_epoch + 1u);
+    if (next == 0u) {
+        // Clear only on 16-bit wrap; normal rebuilds avoid the two O(N) clears.
+        std::fill(tls.seen_reg_epoch.begin(),
+                  tls.seen_reg_epoch.end(), 0u);
+        std::fill(tls.queued_avoid_epoch.begin(),
+                  tls.queued_avoid_epoch.end(), 0u);
+        next = 1u;
+    }
+    tls.marker_epoch = next;
+    return next;
+}
 
 uint32_t g_off_sr_adjs    = 0xB0u;
 uint32_t g_off_sr_adj_cnt = 0xBCu;
@@ -8067,18 +8082,23 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
     if (tls.zone_id.size() < nr) {
         tls.zone_id.resize(nr);
         tls.avoid_zone.resize(nr);
-        tls.seen_reg.resize(nr);
-        tls.queued_avoid.resize(nr);
+        tls.seen_reg_epoch.resize(nr);
+        tls.queued_avoid_epoch.resize(nr);
         tls.seed_regs.resize(nr);
     }
-    int16_t* const zone_id      = tls.zone_id.data();
-    int16_t* const avoid_zone   = tls.avoid_zone.data();
-    uint8_t* const seen_reg     = tls.seen_reg.data();
-    uint8_t* const queued_avoid = tls.queued_avoid.data();
-    int32_t* const seed_regs    = tls.seed_regs.data();
+    int16_t* const zone_id = tls.zone_id.data();
+    int16_t* const avoid_zone = tls.avoid_zone.data();
+    uint16_t* const seen_reg_epoch = tls.seen_reg_epoch.data();
+    uint16_t* const queued_avoid_epoch = tls.queued_avoid_epoch.data();
+    int32_t* const seed_regs = tls.seed_regs.data();
+    const uint16_t marker_epoch = NextNavalZonesEpoch(tls);
 
+    // Keep result arrays initialized because they are passed to the verified
+    // scatter-diff path; only the private boolean work flags use epochs.
     std::memset(zone_id, 0xFF, nr * sizeof(int16_t));
-    std::memset(seen_reg, 0, nr);
+
+    if (tls.work_q.capacity() < nr) tls.work_q.reserve(nr);
+    if (tls.avoid_seeds.capacity() < nr) tls.avoid_seeds.reserve(nr);
 
     int16_t* const prov_zone = *reinterpret_cast<int16_t* const*>(supply_sys + 0x230);
     const int32_t pz_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x23C);
@@ -8090,9 +8110,16 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
     tls.ports.clear();
     tls.port_nodes.clear();
     if (node_cnt > 0) {
+        const size_t node_hint = static_cast<size_t>(node_cnt);
+        if (tls.ports.capacity() < node_hint) tls.ports.reserve(node_hint);
+        if (tls.port_nodes.capacity() < node_hint) tls.port_nodes.reserve(node_hint);
         const uint8_t* cur = nodes_base;
         const uint8_t* const end = cur + static_cast<int64_t>(node_cnt) * 0xE8LL;
-        for (; cur != end; cur += 0xE8) {
+        size_t node_index = 0u;
+        for (; cur != end; cur += 0xE8, ++node_index) {
+            if ((node_index & 3u) == 0u && (node_index + 4u) < node_hint) {
+                _mm_prefetch(reinterpret_cast<const char*>(cur + 0xE8u * 4u), _MM_HINT_T0);
+            }
             const int32_t t = *reinterpret_cast<const int32_t*>(cur + 8);
             if (((t - 3) & ~2) != 0) continue;
             const int32_t np = *reinterpret_cast<const int32_t*>(cur + 4);
@@ -8110,8 +8137,8 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
             });
             if (t == 3) {
                 const int32_t reg_id = *reinterpret_cast<const int32_t*>(sr + 0x60);
-                if (seen_reg[reg_id] == 0u) {
-                    seen_reg[reg_id] = 1u;
+                if (seen_reg_epoch[reg_id] != marker_epoch) {
+                    seen_reg_epoch[reg_id] = marker_epoch;
                     seed_regs[seed_cnt++] = reg_id;
                 }
                 tls.ports.push_back(NavalPortKey16{
@@ -8151,7 +8178,7 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         return;
     }
 
-    std::memset(queued_avoid, 0, nr);
+    // queued_avoid_epoch is already logically clear for this marker_epoch.
 
     const int32_t ports_cnt = static_cast<int32_t>(tls.ports.size());
     if (ports_cnt > 1) {
@@ -8176,7 +8203,13 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
     const uint8_t* const dip = *reinterpret_cast<const uint8_t* const*>(ctry + 0xF88);
     const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(dip + 8);
     const int32_t rel_cnt = *reinterpret_cast<const int32_t*>(dip + 0x14);
+    if (rel_cnt > 0 && tls.allies.capacity() < static_cast<size_t>(rel_cnt)) {
+        tls.allies.reserve(static_cast<size_t>(rel_cnt));
+    }
     for (int32_t i = 0; i < rel_cnt; ++i) {
+        if ((i & 7) == 0 && (i + 8) < rel_cnt) {
+            _mm_prefetch(reinterpret_cast<const char*>(rels + i + 8), _MM_HINT_T0);
+        }
         const uint8_t* const rel = rels[i];
         if (*reinterpret_cast<const int64_t*>(rel + 0x268) != 0) {
             const uint32_t rtag = *reinterpret_cast<const uint32_t*>(rel + 0x50);
@@ -8203,7 +8236,7 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
 
     for (int32_t s = 0; s < seed_cnt; ++s) {
         const int32_t reg_id = seed_regs[s];
-        if (zone_id[reg_id] >= 0 || queued_avoid[reg_id] != 0u) continue;
+        if (zone_id[reg_id] >= 0 || queued_avoid_epoch[reg_id] == marker_epoch) continue;
         const uint8_t acc = region_access[reg_id];
         ++pos_id;
         --neg_id;
@@ -8213,9 +8246,9 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         if (acc == 2u) {
             zone_id[reg_id] = my_id;
         } else if (acc == 1u) {
-            if (queued_avoid[reg_id] == 0u) {
+            if (queued_avoid_epoch[reg_id] != marker_epoch) {
                 tls.avoid_seeds.push_back(NavalAvoidSeed16{sr, my_id, {0, 0, 0}});
-                queued_avoid[reg_id] = 1u;
+                queued_avoid_epoch[reg_id] = marker_epoch;
             }
         } else {
             tls.work_q.clear();
@@ -8230,14 +8263,17 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
                 const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + g_off_sr_adj_cnt);
                 if (!adjs || acnt <= 0) continue;
                 for (int32_t a = 0; a < acnt; ++a) {
+                    if ((a & 3) == 0 && (a + 4) < acnt) {
+                        _mm_prefetch(reinterpret_cast<const char*>(adjs + a + 4), _MM_HINT_T0);
+                    }
                     const uint8_t* const adj = adjs[a];
                     const int32_t aid = *reinterpret_cast<const int32_t*>(adj + 0x60);
                     if (zone_id[aid] != -1) continue;
                     const int32_t res = g_fn_can_pass_naval_reg(cur, adj, &ctx);
                     if (res == 1) {
-                        if (queued_avoid[aid] == 0u) {
+                        if (queued_avoid_epoch[aid] != marker_epoch) {
                             tls.avoid_seeds.push_back(NavalAvoidSeed16{adj, my_id, {0, 0, 0}});
-                            queued_avoid[aid] = 1u;
+                            queued_avoid_epoch[aid] = marker_epoch;
                         }
                     } else if (res == 3) {
                         tls.work_q.push_back(adj);
@@ -8271,6 +8307,9 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
             const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + g_off_sr_adj_cnt);
             if (!adjs || acnt <= 0) continue;
             for (int32_t a = 0; a < acnt; ++a) {
+                if ((a & 3) == 0 && (a + 4) < acnt) {
+                    _mm_prefetch(reinterpret_cast<const char*>(adjs + a + 4), _MM_HINT_T0);
+                }
                 const uint8_t* const adj = adjs[a];
                 const int32_t res = g_fn_can_pass_naval_reg(cur, adj, &ctx);
                 if (((res - 1) & ~2) != 0) continue;
@@ -11973,6 +12012,37 @@ SimAccelStats GetSimAccelStats() {
 static uint32_t __fastcall FakeDlcMaskFn() { return 0x05u; }
 
 bool RunSimAccelUnitTests() {
+    {
+        NavalZonesTls markers{};
+        markers.seen_reg_epoch.resize(10u);
+        markers.queued_avoid_epoch.resize(10u);
+        const uint16_t e1 = NextNavalZonesEpoch(markers);
+        markers.seen_reg_epoch[2] = e1;
+        markers.queued_avoid_epoch[5] = e1;
+        const uint16_t e2 = NextNavalZonesEpoch(markers);
+        if (e1 == 0u || e2 == e1 ||
+            markers.seen_reg_epoch[2] == e2 ||
+            markers.queued_avoid_epoch[5] == e2) {
+            printf("[FAIL] Naval region marker epoch separation\n");
+            return false;
+        }
+
+        markers.marker_epoch = 0xFFFFu;
+        std::fill(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(), 7u);
+        std::fill(markers.queued_avoid_epoch.begin(), markers.queued_avoid_epoch.end(), 9u);
+        const uint16_t wrapped = NextNavalZonesEpoch(markers);
+        const bool cleared =
+            wrapped == 1u &&
+            std::all_of(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(),
+                        [](uint16_t v) noexcept { return v == 0u; }) &&
+            std::all_of(markers.queued_avoid_epoch.begin(), markers.queued_avoid_epoch.end(),
+                        [](uint16_t v) noexcept { return v == 0u; });
+        if (!cleared) {
+            printf("[FAIL] Naval region marker epoch wrap clear\n");
+            return false;
+        }
+    }
+
     alignas(64) uint8_t fake_db[64 * 0x78]{};
     *reinterpret_cast<uint32_t*>(fake_db + 2 * 0x78 + 0x60) = (1u << 4);
     *reinterpret_cast<uint32_t*>(fake_db + 3 * 0x78 + 0x68) = 0x02u;
