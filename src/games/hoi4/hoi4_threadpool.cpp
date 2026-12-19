@@ -1106,6 +1106,60 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
 }
 
 bool RunThreadPoolUnitTests() {
+    {
+        const uint32_t saved_worker_prio_off = g_off_worker_prio;
+        g_off_worker_prio = 0x40u;
+
+        alignas(16) uint8_t fake_manager[0xA00]{};
+        alignas(16) uint8_t fake_worker[0x180]{};
+        alignas(16) uint8_t fake_global_header[0x180]{};
+        uint8_t* manager_ptr = fake_manager;
+        std::memcpy(fake_worker, &manager_ptr, sizeof(manager_ptr));
+        const int32_t priority_normal = 1;
+        std::memcpy(fake_worker + 0x40u, &priority_normal, sizeof(priority_normal));
+
+        auto* const normal_lane = fake_manager + 0x100u + 0x2C0u;
+        uint8_t* global_header_ptr = fake_global_header;
+        std::memcpy(normal_lane + 0x298u, &global_header_ptr, sizeof(global_header_ptr));
+
+        WorkerHotContext hot{};
+        const bool built = BuildWorkerHotContext(fake_worker, hot);
+        const bool layout_ok =
+            built &&
+            hot.ready &&
+            hot.worker_ctx == fake_worker &&
+            hot.manager == fake_manager &&
+            hot.lane == normal_lane &&
+            hot.lane_index == 1u &&
+            hot.priority == priority_normal &&
+            hot.local_queue == fake_worker + 0x100u &&
+            hot.global_queue == fake_global_header + 0x80u &&
+            hot.stop_flag == reinterpret_cast<const volatile uint8_t*>(fake_worker + 0x13u) &&
+            hot.active_run == reinterpret_cast<const volatile int32_t*>(normal_lane + 0x40u);
+
+        const int32_t priority_low = 0;
+        std::memcpy(fake_worker + 0x40u, &priority_low, sizeof(priority_low));
+        const bool low_ok = BuildWorkerHotContext(fake_worker, hot) &&
+                            hot.lane_index == 2u &&
+                            hot.lane == fake_manager + 0x100u + 2u * 0x2C0u;
+
+        const int32_t priority_high = 2;
+        std::memcpy(fake_worker + 0x40u, &priority_high, sizeof(priority_high));
+        const bool high_ok = BuildWorkerHotContext(fake_worker, hot) &&
+                             hot.lane_index == 0u &&
+                             hot.lane == fake_manager + 0x100u;
+
+        const int32_t priority_invalid = 3;
+        std::memcpy(fake_worker + 0x40u, &priority_invalid, sizeof(priority_invalid));
+        const bool invalid_rejected = !BuildWorkerHotContext(fake_worker, hot);
+        g_off_worker_prio = saved_worker_prio_off;
+
+        if (!layout_ok || !low_ok || !high_ok || !invalid_rejected) {
+            printf("[FAIL] WorkerHotContext layout/priority mapping\n");
+            return false;
+        }
+    }
+
     constexpr int32_t kW = 6;
     alignas(16) uint8_t slots_mem[kW * 0xA0u]{};
     static int32_t s_wake_order[16]{};
