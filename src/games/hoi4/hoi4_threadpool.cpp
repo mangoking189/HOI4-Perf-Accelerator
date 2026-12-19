@@ -368,11 +368,15 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
         }
 
         uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
-        const uint8_t state =
-            *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        const auto* const state_ptr =
+            reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        const uint8_t state = *state_ptr;
         if (state == 1u) {
             wake_fn(slot);
             ++woken;
+            if (*state_ptr != 2u) {
+                fallback_slots[fallback_count++] = static_cast<uint16_t>(i);
+            }
         } else if (state != 2u) {
             fallback_slots[fallback_count++] = static_cast<uint16_t>(i);
         }
@@ -381,8 +385,10 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
     for (int32_t i = 0; i < fallback_count && woken < target; ++i) {
         uint8_t* const slot =
             slots + static_cast<size_t>(fallback_slots[i]) * 0xA0u;
-        wake_fn(slot);
-        ++woken;
+        if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+            wake_fn(slot);
+            ++woken;
+        }
     }
     return woken;
 }
