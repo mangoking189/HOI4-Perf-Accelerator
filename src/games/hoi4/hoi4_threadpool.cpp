@@ -219,6 +219,11 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const uint8_t* slots = *reinterpret_cast<const uint8_t* const*>(lane);
     if (!slots) return false;
     for (int32_t i = 0; i < count; ++i) {
+        if ((i & 3) == 0 && (i + 4) < count) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
         if (*reinterpret_cast<const volatile uint8_t*>(
                 slots + static_cast<size_t>(i) * 0xA0u + 0x98u) == 1u) {
             return true;
@@ -235,7 +240,12 @@ int32_t WakeWorkerMode0Bounded(uint8_t* slots,
     int32_t first_active = -1;
 
     for (int32_t i = 0; i < num_slots; ++i) {
-        uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
+        uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
         if (st == 1u) {
             wake_fn(slot);
@@ -265,6 +275,11 @@ int32_t CascadeWakeDemandBounded(uint8_t* slots,
     int32_t sleep_cnt = 0;
 
     for (int32_t i = 0; i < num_slots; ++i) {
+        if ((i & 3) == 0 && (i + 4) < num_slots) {
+            const uint8_t* const ahead =
+                slots + static_cast<size_t>(i + 4) * 0xA0u + 0x98u;
+            _mm_prefetch(reinterpret_cast<const char*>(ahead), _MM_HINT_T0);
+        }
         uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
         if (st == 2u) {
@@ -420,6 +435,8 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     const auto* const glob_tail = hot.global_tail;
 
     auto cascade_wake_if_more_work = [&]() noexcept {
+        PrefetchQueueControl(local_q);
+        if (global_q) PrefetchQueueControl(global_q);
         const int32_t rem = QueuedItemCount(loc_head, loc_tail) +
                             (glob_head ? QueuedItemCount(glob_head, glob_tail) : 0);
         if (rem <= 0) return;
