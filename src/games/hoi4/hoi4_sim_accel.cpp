@@ -12012,6 +12012,37 @@ SimAccelStats GetSimAccelStats() {
 static uint32_t __fastcall FakeDlcMaskFn() { return 0x05u; }
 
 bool RunSimAccelUnitTests() {
+    {
+        NavalZonesTls markers{};
+        markers.seen_reg_epoch.resize(8u);
+        markers.queued_avoid_epoch.resize(8u);
+        const uint16_t e1 = NextNavalZonesEpoch(markers, 8u);
+        markers.seen_reg_epoch[2] = e1;
+        markers.queued_avoid_epoch[5] = e1;
+        const uint16_t e2 = NextNavalZonesEpoch(markers, 8u);
+        if (e1 == 0u || e2 == e1 ||
+            markers.seen_reg_epoch[2] == e2 ||
+            markers.queued_avoid_epoch[5] == e2) {
+            printf("[FAIL] Naval region marker epoch separation\n");
+            return false;
+        }
+
+        markers.marker_epoch = 0xFFFFu;
+        std::fill(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(), 7u);
+        std::fill(markers.queued_avoid_epoch.begin(), markers.queued_avoid_epoch.end(), 9u);
+        const uint16_t wrapped = NextNavalZonesEpoch(markers, 8u);
+        const bool cleared =
+            wrapped == 1u &&
+            std::all_of(markers.seen_reg_epoch.begin(), markers.seen_reg_epoch.end(),
+                        [](uint16_t v) noexcept { return v == 0u; }) &&
+            std::all_of(markers.queued_avoid_epoch.begin(), markers.queued_avoid_epoch.end(),
+                        [](uint16_t v) noexcept { return v == 0u; });
+        if (!cleared) {
+            printf("[FAIL] Naval region marker epoch wrap clear\n");
+            return false;
+        }
+    }
+
     alignas(64) uint8_t fake_db[64 * 0x78]{};
     *reinterpret_cast<uint32_t*>(fake_db + 2 * 0x78 + 0x60) = (1u << 4);
     *reinterpret_cast<uint32_t*>(fake_db + 3 * 0x78 + 0x68) = 0x02u;
